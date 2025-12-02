@@ -30,30 +30,63 @@ class JEAgent:
     
     def trigger_rpa_bot(self, journal_entries: List[JournalEntry]) -> Dict[str, str]:
         """Trigger Power Automate RPA flow with journal entries"""
-        payload = {
-            "entries": [{"id": je.id, "amount": je.amount, "account": je.account} 
-                       for je in journal_entries]
-        }
+        # Send one entry at a time to match flat schema
+        results = {}
+        for je in journal_entries:
+            payload = {
+                "url": "https://9239188-sb1.app.netsuite.com/app/login/secure/enterpriselogin.nl",
+                "userName": "balajid@metriqe.com",
+                "password": "Metriqe@25",
+                "max_retries": 2,
+                "timeout": 30,
+                "subsidiary": "Staybridge Suites Fargo",
+                "memo_main": f"MTQ-GL Journal Entry {je.id}",
+                "account_debit": str(je.account),
+                "memo_debit": f"Journal Entry {je.id}",
+                "account_credit": str(je.account),
+                "amount_debit": int(abs(je.amount)),
+                "amount_credit": int(abs(je.amount)),
+                "memo_credit": f"Journal Entry {je.id}"
+            }
+            
+            try:
+                self.logger.info(f"Triggering Power Automate for entry {je.id}...")
+                # Increased timeout for PAD flow completion
+                response = requests.post(self.rpa_endpoint, json=payload, timeout=300)  # 5 minutes
+                response.raise_for_status()
+                
+                # Parse response from PAD completion
+                response_data = response.json()
+                status = response_data.get('status', 'unknown')
+                
+                if status == 'success':
+                    results[je.id] = 'approved'
+                    self.logger.info(f"PAD flow completed successfully for {je.id}")
+                else:
+                    results[je.id] = 'failed'
+                    self.logger.error(f"PAD flow failed for {je.id}: {response_data}")
+                    
+            except requests.RequestException as e:
+                self.logger.error(f"Power Automate failed for {je.id}: {e}")
+                results[je.id] = 'failed'
+                
+        return results
         
-        try:
-            response = requests.post(self.rpa_endpoint, json=payload, timeout=30)
-            response.raise_for_status()
-            return response.json()
-        except requests.RequestException as e:
-            self.logger.error(f"Power Automate flow failed: {e}")
-            # Return mock job IDs for testing
-            return {je.id: f"job_{je.id}" for je in journal_entries}
+
     
     def check_approval_status(self, rpa_job_id: str) -> str:
-        """Check approval status from RPA bot"""
+        """Check approval status from database (updated by webhook)"""
         try:
-            response = requests.get(f"{self.rpa_endpoint}/status/{rpa_job_id}", timeout=10)
-            response.raise_for_status()
-            return response.json().get("status", "unknown")
-        except requests.RequestException as e:
+            with self.db_connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT status FROM journal_entries WHERE rpa_job_id = %s",
+                    (rpa_job_id,)
+                )
+                result = cursor.fetchone()
+                return result[0] if result else "pending"
+        except Exception as e:
             self.logger.error(f"Status check failed: {e}")
-            # Return approved for testing when RPA bot is unavailable
-            return "approved"
+            return "pending"
     
     def update_database(self, entry_id: str, status: str):
         """Update journal entry status in database"""
